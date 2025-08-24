@@ -1,0 +1,301 @@
+#include "task.h"
+
+extern TIM_HandleTypeDef htim2;
+extern TIM_HandleTypeDef htim21;
+extern uint8_t en_it;
+
+volatile uint8_t shiftIndex = 0;
+
+AHT20 aht;
+DateTime dateTime;
+DateTime alarmDateTime;
+Segment7 dateSeg[8];
+Segment7 timeSeg[6];
+Segment7 tempSeg[3];
+Segment7 humiSeg[2];
+
+typedef struct {
+	Rect area;
+	uint8_t modevaule;
+} Touchzone;
+
+Touchzone zones[] = { { { 30, 10, 75, 95 }, 2 }, { { 120, 10, 195, 95 }, 3 }, {
+		{ 300, 10, 480, 95 }, 4 }, { { 150, 110, 170, 130 }, 5 }, { { 180, 140,
+		200, 160 }, 6 }, { { 210, 90, 230, 100 }, 7 } };
+DateTime count = { .year = 0, .month = 0, .date = 0, .hour = 0, .minute = 0,
+		.second = 0 };
+
+typedef struct {
+	uint8_t mode;
+	uint8_t *value;
+	uint8_t max;
+	Segment7 *seg1;
+	Segment7 *seg2;
+} ModeConfig;
+
+ModeConfig modeConfigs[] = { { 2, &count.hour, 23, &timeSeg[0], &timeSeg[1] }, {
+		3, &count.minute, 59, &timeSeg[2], &timeSeg[3] }, { 4, &count.second,
+		59, &timeSeg[4], &timeSeg[5] }, { 5, &count.year, 99, &dateSeg[0],
+		&dateSeg[1] }, { 6, &count.month, 12, &dateSeg[3], &dateSeg[4] }, { 7,
+		&count.date, 31, &dateSeg[6], &dateSeg[7] } };
+void Clock_Initialize() // 1분당 최소 -1.3초, 최대 -2초정도의 오차가 발생함
+{
+	// LED Initialize
+	led_init(1000);
+
+	// Sensor Initialize
+	AHT20_init();
+
+	// Touch LCD Initialize
+	NEXTION_Change_BaudRate();
+	GetTouch();
+	NEXTION_Send_Instruction("cls WHITE");
+	NEXTION_Send_Instruction("cls WHITE");
+	NEXTION_Send_Instruction("cls WHITE");
+
+	// DFPlayer Initialize
+	Usart2_Init();
+	DFR0299Init();
+	DFSetVolume(30);
+
+	// Timers Initialize
+	HAL_TIM_Base_Start_IT(&htim2);
+	HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_2);
+
+	// Clock Initialize
+	buz_setFreq(1512);
+	for (uint8_t i = 0; i < 8; i++)
+		init7Seg(&dateSeg[i], (Point ) { 200 + i * (SEG_X(4) + 10), 130 + 25 },
+				4);
+	for (uint8_t i = 0; i < 7; i++)
+		dateSeg[0].segments[i].fillColor = dateSeg[1].segments[i].fillColor =
+				dateSeg[3].segments[i].fillColor =
+						dateSeg[4].segments[i].fillColor =
+								dateSeg[6].segments[i].fillColor =
+										dateSeg[7].segments[i].fillColor = 1384;
+
+	for (uint8_t i = 0; i < 6; i++)
+		init7Seg(&timeSeg[i], (Point ) { 35 + i * 70 + (i % 2 == 0) * 10, 15 },
+				10);
+
+	for (uint8_t i = 0; i < 3; i++)
+		init7Seg(&tempSeg[i], (Point ) { 95 + i * 35, 130 }, 5);
+	for (uint8_t i = 0; i < 7; i++)
+		tempSeg[0].segments[i].fillColor = tempSeg[1].segments[i].fillColor =
+				63488;
+
+	for (uint8_t i = 0; i < 2; i++)
+		init7Seg(&humiSeg[i], (Point ) { 95 + i * 35, 180 }, 5);
+	for (uint8_t i = 0; i < 7; i++)
+		humiSeg[0].segments[i].fillColor = humiSeg[1].segments[i].fillColor =
+				31;
+
+	dateTime = DS3231_GetDateTime();
+	DateTime_Validate(&dateTime);
+	rewindTimer(dateTime.second);
+	led_toggle(59, 1);
+	led_update();
+
+}
+void WHITE() {
+	for (uint8_t i = 0; i < 3; i++) {
+		NEXTION_Send_Instruction("cls WHITE");
+	}
+}
+uint8_t editing = 0, mode = 0;
+
+void Clock_MainLoop() {
+	Touch t = GetTouch();
+	Direction d = GetSwipe(t);
+	uint8_t pressed = readSwDirect();
+
+	if (t.state == PRESS)
+		buz_on(1, 10, 0);
+
+	if (!editing && pressed && d) {
+		if (d == L && mode < 1)
+			mode++;
+		if (d == R && mode > 0)
+			mode--;
+		NEXTION_Send_Instruction("cls WHITE");
+		NEXTION_Send_Instruction("cls WHITE");
+		NEXTION_Send_Instruction("cls WHITE");
+		t = (Touch ) { 0 };
+	}
+	if (mode == 0) {
+		dateTime = DS3231_GetDateTime();
+		update7Seg(&timeSeg[0], count.hour / 10);
+		update7Seg(&timeSeg[1], count.hour % 10);
+		update7Seg(&timeSeg[2], count.minute / 10);
+		update7Seg(&timeSeg[3], count.minute % 10);
+		update7Seg(&timeSeg[4], count.second / 10);
+		update7Seg(&timeSeg[5], count.second % 10);
+		update7Seg(&dateSeg[0], count.year / 10);
+		update7Seg(&dateSeg[1], count.year % 10);
+		update7Seg(&dateSeg[3], count.month / 10);
+		update7Seg(&dateSeg[4], count.month % 10);
+		update7Seg(&dateSeg[6], count.date / 10);
+		update7Seg(&dateSeg[7], count.date % 10);
+		update7Seg(&dateSeg[2], 0b11000000);
+		update7Seg(&dateSeg[5], 0b11000000);
+
+		update7Seg(&tempSeg[0], aht.temperature / 10);
+		update7Seg(&tempSeg[1], aht.temperature % 10);
+		update7Seg(&tempSeg[2], 0b10111001);
+
+		update7Seg(&humiSeg[0], aht.humidity);
+		update7Seg(&humiSeg[1], aht.humidity);
+
+		uint8_t dot = dateTime.second % 2;
+		fill(65535 * !dot, (Rect ) { 165, 35, 10, 10 });
+		fill(65535 * !dot, (Rect ) { 165, 75, 10, 10 });
+		fill(65535 * !dot, (Rect ) { 305, 35, 10, 10 });
+		fill(65535 * !dot, (Rect ) { 305, 75, 10, 10 });
+		draw(0, (Rect ) { 165, 35, 10, 10 });
+		draw(0, (Rect ) { 165, 75, 10, 10 });
+		draw(0, (Rect ) { 305, 35, 10, 10 });
+		draw(0, (Rect ) { 305, 75, 10, 10 });
+
+		drawTextR("Temp:", 0, 65535, (Rect ) { 35, 130 + SEG_Y(5) / 2 - 10, 50,
+						20 });
+		drawTextR("Humi:", 0, 65535,
+				(Rect ) { 35, 130 + SEG_Y(5) + SEG_Y(5) / 2 + 10 - 10,
+								50, 20 });
+		drawTextL("%", 0, 65535,
+				(Rect ) { 95 + (SEG_X(5) + 10) * 2, 130 + SEG_Y(5)
+								+ SEG_Y(5) / 2 + 10 - 10, 50, 20 });
+		drawText("Year", 0, 65535, (Rect ) { 200 + 0 * (SEG_X(4) + 10), 130, 50,
+						25 });
+		drawText("Month", 0, 65535, (Rect ) { 200 + 3 * (SEG_X(4) + 10), 130,
+						50, 25 });
+		drawText("Date", 0, 65535, (Rect ) { 200 + 6 * (SEG_X(4) + 10), 130, 50,
+						25 });
+
+		for (uint8_t i = 0; i < 6; i++) {
+			reset7Seg(&timeSeg[i]);
+		}
+		for (uint8_t i = 0; i < 8; i++) {
+			reset7Seg(&dateSeg[i]);
+		}
+		for (uint8_t i = 0; i < 3; i++) {
+			reset7Seg(&tempSeg[i]);
+		}
+		for (uint8_t i = 0; i < 2; i++) {
+			reset7Seg(&humiSeg[i]);
+		}
+
+		if (t.state == PRESS) {
+			for (int i = 0; i < sizeof(zones) / sizeof(zones[0]); i++) {
+				if (isTouched(t, zones[i].area)) {
+					mode = zones[i].modevaule;
+					for (int j = 0; j < 3; j++) {
+						NEXTION_Send_Instruction("cls WHITE");
+					}
+					break;
+				}
+			}
+		}
+	}
+	static uint8_t isButtonPressed = 0;
+	static uint8_t showEditAlarm = 0;
+
+	if (mode == 2 || mode == 3 || mode == 4) {
+		showEditAlarm = 1;
+
+		if (isTouched(t, (Rect ) { 300, 200, 250, 400 }) && t.state == PRESS) {
+			isButtonPressed = !isButtonPressed; // 토글: 0 → 1, 1 → 0
+		}
+
+		uint16_t color = isButtonPressed ? 13798 : 23307;
+		drawText("Edit Alarm", 1, color, (Rect ) { 300, 200, 250, 400 });
+	}
+
+	if (mode == 0) {
+		showEditAlarm = 0;
+		fill(65535, (Rect ) { 300, 200, 250, 400 }); // 해당 영역을 흰색으로 덮음
+	}
+
+	for (int i = 0; i < sizeof(modeConfigs) / sizeof(modeConfigs[0]); i++) {
+		if (mode == modeConfigs[i].mode) {
+			handleMode(&modeConfigs[i]);
+			break;
+		}
+	}
+	if(mode==1){
+		line(1, (Point){10,40}, (Point){80,40});
+		if(pressed==1){
+			mode=0;
+		}
+	}
+
+}
+
+
+void handleMode(const ModeConfig *cfg) {
+uint8_t pressed = readSwDirect();
+update7Seg(cfg->seg1, *(cfg->value) / 10);
+update7Seg(cfg->seg2, *(cfg->value) % 10);
+reset7Seg(cfg->seg1);
+reset7Seg(cfg->seg2);
+
+// 날짜 모드일 경우 월에 따라 최대 일수 계산
+uint8_t maxValue = cfg->max;
+if (cfg->mode == 7) {
+	switch (count.month) {
+	case 1:
+	case 3:
+	case 5:
+	case 7:
+	case 8:
+	case 10:
+	case 12:
+		maxValue = 31;
+		break;
+	case 4:
+	case 6:
+	case 9:
+	case 11:
+		maxValue = 30;
+		break;
+	case 2:
+		maxValue = (count.year % 4 == 0) ? 29 : 28;
+		break;
+	default:
+		maxValue = 31;
+		break;
+	}
+}
+
+if (en_it == 1) {
+	(*(cfg->value))++;
+	if (*(cfg->value) > maxValue) {
+		*(cfg->value) = 1;
+	}
+} else if (en_it == 2) {
+	if (*(cfg->value) == 1) {
+		*(cfg->value) = maxValue;
+	} else {
+		(*(cfg->value))--;
+	}
+}
+
+if (pressed == 1) {
+	mode = 0;
+}
+en_it = 0;
+}
+
+/*
+ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+
+ if (htim->Instance == TIM2)
+ {
+ for (uint8_t i = 0; i < 59; i++)
+ led_toggle(i, i >= (59 - dateTime.second));
+ led_toggle(shiftIndex++, 1);
+ led_update();
+
+ if (shiftIndex == 59) shiftIndex = 0;
+ }
+ }
+ */
